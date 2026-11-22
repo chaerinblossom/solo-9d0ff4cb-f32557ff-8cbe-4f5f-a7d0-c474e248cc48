@@ -23,16 +23,19 @@
   th { background: #f0f4f8; }
   .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 13px; color: #fff; white-space: nowrap; }
   .st-RUNNING { background: #2563eb; } .st-PAUSING { background: #d97706; } .st-PAUSED { background: #7c3aed; }
+  .st-SHRINKING { background: #0d9488; } .st-SHRINK_PAUSING { background: #ca8a04; } .st-SHRINK_PAUSED { background: #9333ea; }
   .st-COMPLETED { background: #16a34a; } .st-TIMEOUT { background: #dc2626; } .st-FAILED { background: #6b7280; }
   .bar { background: #e4e7eb; border-radius: 4px; height: 10px; width: 140px; overflow: hidden; display: inline-block; vertical-align: middle; }
   .bar > div { background: #2680c2; height: 100%; }
   .small { font-size: 12px; color: #52606d; }
+  button.teal { background: #0d9488; }
 </style>
 </head>
 <body>
 <h1>缩略图批作业台</h1>
-<p class="hint">值班流程：先「暂停」停住写盘（全部存活进程停住后才显示「已暂停」并停止计时）→ 核对进度 →「继续」让原进程按剩余时限接着跑。
-运行中或暂停确认中，时限一到即强杀整个进程组并报超时；作业结束后，迟到的暂停/继续不会改动结果。</p>
+<p class="hint">值班流程：需要让 CPU 时点「缩容为单进程」——被点名的 worker 只写完手头已领的图就退出，未领编号由留下的进程接手，
+存活工作进程数降到 1 即报缩容完成（重复点击沿用同一次缩容）；需要核对时先「暂停」停住写盘（全部存活进程停住后才显示「已暂停」并停止计时）→ 核对进度 →「继续」让原进程按剩余时限接着跑。
+缩容期间可照常暂停/继续，沿用原时限；运行中、暂停确认中或缩容中时限一到即强杀整个进程组并报超时；作业结束后页面直接显示作业结果，迟到操作不会改动结果。</p>
 
 <form id="create-form">
   <label>运行时限（秒）<input name="limit" type="number" step="1" min="1" max="3600" value="30"></label>
@@ -46,7 +49,7 @@
 
 <table>
   <thead>
-    <tr><th>作业</th><th>状态</th><th>进度</th><th>剩余时限</th><th>已运行</th><th>组内进程</th><th>消息</th><th>操作</th></tr>
+    <tr><th>作业</th><th>状态</th><th>进度</th><th>剩余时限</th><th>已运行</th><th>存活工作进程</th><th>消息</th><th>操作</th></tr>
   </thead>
   <tbody id="rows"></tbody>
 </table>
@@ -65,7 +68,8 @@ function showNote(text, ok) {
 }
 
 function fmtRemaining(j) {
-  if (j.state === 'PAUSED') return '已冻结 ' + j.remaining.toFixed(1) + 's';
+  if (j.state === 'PAUSED' || j.state === 'SHRINK_PAUSED')
+    return '已冻结 ' + j.remaining.toFixed(1) + 's';
   if (j.remaining === null || j.remaining === undefined) return '—';
   return j.remaining.toFixed(1) + 's';
 }
@@ -83,21 +87,29 @@ function render(jobs) {
           '<span class="small">' + j.done + '/' + j.total + '</span></td>' +
       '<td>' + fmtRemaining(j) + '</td>' +
       '<td>' + j.elapsed_active.toFixed(1) + 's</td>' +
-      '<td class="small" title="' + procs + '">' + j.processes.length + ' 个</td>' +
+      '<td class="small" title="' + procs + '">' + j.workers_alive + ' 个（初始 ' + j.workers + '）</td>' +
       '<td class="small"></td>' +
       '<td></td>';
     tr.children[6].textContent = j.message || '';
     const ops = tr.children[7];
+    const canPause = (j.state === 'RUNNING' || j.state === 'SHRINKING');
+    const canResume = (j.state === 'PAUSED' || j.state === 'SHRINK_PAUSED');
+    const canShrink = ['RUNNING', 'PAUSED', 'SHRINKING', 'SHRINK_PAUSING', 'SHRINK_PAUSED'].includes(j.state);
     const bp = document.createElement('button');
     bp.textContent = '暂停';
-    bp.disabled = j.state !== 'RUNNING';
+    bp.disabled = !canPause;
     bp.onclick = () => act(j.id, 'pause');
     const br = document.createElement('button');
     br.textContent = '继续';
     br.className = 'ghost';
-    br.disabled = j.state !== 'PAUSED';
+    br.disabled = !canResume;
     br.onclick = () => act(j.id, 'resume');
-    ops.append(bp, ' ', br);
+    const bs = document.createElement('button');
+    bs.textContent = '缩容为单进程';
+    bs.className = 'teal';
+    bs.disabled = !canShrink;
+    bs.onclick = () => act(j.id, 'shrink', { target: 1 });
+    ops.append(bp, ' ', br, ' ', bs);
     rowsEl.appendChild(tr);
   }
 }
@@ -109,8 +121,12 @@ async function refresh() {
   } catch (e) { /* 忽略瞬时网络错误 */ }
 }
 
-async function act(id, op) {
-  const r = await fetch('/api/jobs/' + id + '/' + op, { method: 'POST' });
+async function act(id, op, payload) {
+  const r = await fetch('/api/jobs/' + id + '/' + op, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
   const body = await r.json().catch(() => ({}));
   showNote(body.note || (r.ok ? '已受理' : '操作被拒绝'), r.ok);
   refresh();

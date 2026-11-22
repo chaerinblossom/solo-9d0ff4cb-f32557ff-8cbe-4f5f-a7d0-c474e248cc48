@@ -79,5 +79,20 @@ def resume_job(job_id):
     return jsonify(body), (200 if accepted else 409)
 
 
+@app.post("/api/jobs/<job_id>/shrink")
+def shrink_job(job_id):
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        target = int(data.get("target", 1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "目标进程数必须是整数"}), 400
+    job, accepted, note = manager.shrink(job_id, target)
+    if job is None:
+        return jsonify({"error": "作业不存在"}), 404
+    body = snapshot(job)
+    body.update({"accepted": accepted, "note": note})
+    return jsonify(body), (200 if accepted else 409)
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), threaded=True)
